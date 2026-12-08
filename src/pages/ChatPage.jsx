@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Camera, Sparkles, LoaderCircle, Bot, User } from 'lucide-react';
-import { sendChatMessage, uploadReceipt } from '../api/chat';
+import { Send, Camera, LoaderCircle, Bot, User } from 'lucide-react';
+import { createChatRequest, sendChatMessage, uploadReceipt } from '../api/chat';
 import { useQueryClient } from '@tanstack/react-query';
 import { formatCurrency } from '../utils/formatters';
 
@@ -17,11 +17,19 @@ export function ChatPage() {
   const queryClient = useQueryClient();
   const [messages, setMessages] = useState([WELCOME_MESSAGE]);
   const [input, setInput] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
+  const [chatStatus, setChatStatus] = useState('');
   const [isUploading, setIsUploading] = useState(false);
+  const isLoading = Boolean(chatStatus);
 
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
+  const activeRequest = useRef(null);
+  const pendingCheck = useRef(null);
+
+  useEffect(() => () => {
+    clearTimeout(pendingCheck.current);
+    activeRequest.current = null;
+  }, []);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -29,54 +37,76 @@ export function ChatPage() {
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages, isLoading]);
+  }, [messages, chatStatus, isUploading]);
 
-  const handleSend = async (e) => {
-    e?.preventDefault();
+  const checkChat = async (request) => {
+    try {
+      const { status, data } = await sendChatMessage(request);
+      if (activeRequest.current !== request) return;
+      if (status === 202) {
+        setChatStatus(data.reply || 'Your message is still being processed.');
+        pendingCheck.current = setTimeout(() => checkChat(request), 2000);
+        return;
+      }
+
+      const assistantMsg = {
+        id: `${request.key}-reply`,
+        role: 'assistant',
+        content: data.reply,
+        timestamp: new Date(),
+      };
+
+      setMessages((prev) => prev.flatMap((msg) =>
+        msg.id === request.key
+          ? [{ ...msg, request: null, feedback: null }, assistantMsg]
+          : [msg]
+      ));
+      queryClient.invalidateQueries();
+    } catch (err) {
+      if (activeRequest.current !== request) return;
+      const canRetry = err.status === undefined || err.status >= 500;
+      setMessages((prev) => prev.map((msg) =>
+        msg.id === request.key
+          ? { ...msg, canRetry, feedback: err.message || 'Please try again.' }
+          : msg
+      ));
+    }
+    activeRequest.current = null;
+    setChatStatus('');
+  };
+
+  const startChat = (request) => {
+    activeRequest.current = request;
+    setChatStatus('Thinking...');
+    void checkChat(request);
+  };
+
+  const handleSend = (e) => {
+    e.preventDefault();
     const text = input.trim();
-    if (!text || isLoading) return;
+    if (!text || activeRequest.current || isUploading) return;
 
-    const userMsg = {
-      id: String(Date.now()),
+    const history = messages
+      .filter((msg) => msg.id !== 'welcome' && !msg.request && !msg.isError)
+      .map(({ role, content }) => ({ role, content }));
+    const request = createChatRequest(text, history);
+    setMessages((prev) => [...prev, {
+      id: request.key,
       role: 'user',
       content: text,
       timestamp: new Date(),
-    };
-
-    setMessages((prev) => [...prev, userMsg]);
+      request,
+    }]);
     setInput('');
-    setIsLoading(true);
+    startChat(request);
+  };
 
-    try {
-      const history = messages
-        .filter((m) => m.id !== 'welcome')
-        .map((m) => ({ role: m.role, content: m.content }));
-
-      const response = await sendChatMessage(text, history);
-
-      const assistantMsg = {
-        id: String(Date.now() + 1),
-        role: 'assistant',
-        content: response.reply || response.message || 'I processed that.',
-        timestamp: new Date(),
-      };
-
-      setMessages((prev) => [...prev, assistantMsg]);
-      queryClient.invalidateQueries();
-    } catch (err) {
-      const errorMsg = {
-        id: String(Date.now() + 1),
-        role: 'assistant',
-        content: `Sorry, I encountered an error: ${
-          err instanceof Error ? err.message : 'Please try again.'
-        }`,
-        timestamp: new Date(),
-        isError: true,
-      };
-      setMessages((prev) => [...prev, errorMsg]);
-    } finally {
-      setIsLoading(false);
-    }
+  const handleRetry = (msg) => {
+    if (activeRequest.current || isUploading) return;
+    setMessages((prev) => prev.map((entry) =>
+      entry.id === msg.id ? { ...entry, feedback: null } : entry
+    ));
+    startChat(msg.request);
   };
 
   const handleFileUpload = async (e) => {
@@ -162,6 +192,29 @@ export function ChatPage() {
                 }`}
               >
                 <div className="whitespace-pre-line">{msg.content}</div>
+                {msg.feedback && (
+                  <div className="mt-2 text-xs">
+                    <p role="alert">{msg.feedback}</p>
+                    {msg.canRetry && (
+                      <button
+                        type="button"
+                        className="mt-1 underline"
+                        disabled={isLoading || isUploading}
+                        onClick={() => handleRetry(msg)}
+                      >
+                        Retry
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="mt-1 ml-2 underline"
+                      disabled={isLoading || isUploading}
+                      onClick={() => setInput(msg.content)}
+                    >
+                      Edit message
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           );
@@ -172,10 +225,10 @@ export function ChatPage() {
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-surface-muted text-primary-700">
               <Bot size={16} />
             </span>
-            <div className="card flex items-center gap-2 px-4 py-3 text-xs text-ink-muted">
+            <div role="status" className="card flex items-center gap-2 px-4 py-3 text-xs text-ink-muted">
               <LoaderCircle size={15} className="animate-spin text-primary-600" />
               <span>
-                {isUploading ? 'Analyzing receipt image...' : 'Thinking...'}
+                {isUploading ? 'Analyzing receipt image...' : chatStatus}
               </span>
             </div>
           </div>

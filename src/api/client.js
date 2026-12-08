@@ -42,7 +42,13 @@ export function setAuthTokenProvider(getToken, onExpired) {
   if (onExpired) onSessionExpired = onExpired;
 }
 
-export async function apiFetch(path, options = {}, timeoutMs = 45000, requiresAuth = true) {
+export async function apiFetch(
+  path,
+  options = {},
+  timeoutMs = 45000,
+  requiresAuth = true,
+  includeStatus = false
+) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -74,7 +80,8 @@ export async function apiFetch(path, options = {}, timeoutMs = 45000, requiresAu
       return undefined;
     }
 
-    return await response.json();
+    const data = await response.json();
+    return includeStatus ? { status: response.status, data } : data;
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
       throw new Error(
